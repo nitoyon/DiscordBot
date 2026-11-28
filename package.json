@@ -17,6 +17,7 @@
     "@anthropic-ai/claude-agent-sdk": "^0.2.42",
     "@dotenvx/dotenvx": "^1.52.0",
     "discord.js": "^14.25.1",
+    "google-auth-library": "^11.3.4",
     "sharp": "^0.35.5",
     "tesseract.js": "^7.0.0",
     "tsx": "^4.21.0",

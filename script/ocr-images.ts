@@ -7,22 +7,33 @@
  *   2. 画像をダウンロード
  *   3. 画像下半分の白いカードを検出し、アイコン除去・二値化して日本語で OCR (card-ocr.ts)
  *   4. OCR 結果と displayName を出力
- *   5. ✅ を追加 (👀 は外す)
- *   6. カードを検出できなかった画像があれば、何枚目かをリプライで知らせる
+ *   5. OCR 結果を Google Spreadsheet に追記 (sheets.ts)
+ *   6. ✅ を追加 (👀 は外す)
+ *   7. カードを検出できなかった画像があれば、何枚目かをリプライで知らせる
  * を実行し、最後に検出できなかった画像の一覧を出力して終了する。
  *
  * 使い方:
  *   npx tsx script/ocr-images.ts <チャンネル名> [--config .env.yaml] [--all-users] [--force]
  *
  * --force を付けると ✅ を無視し、取得できた履歴 (最大 400 件) をすべて処理する。
+ * (スプレッドシートには重複して追記される)
  *
  * トークンは .env.yaml の discord.token (環境変数 DISCORD があれば優先)。
  * 対象ユーザーは discord.user。--all-users を付けると bot 以外の全ユーザー。
+ *
+ * スプレッドシートの設定は環境変数 (dotenvx の .env) で行う:
+ *   GOOGLE_CREDENTIALS  サービスアカウントの credential JSON のパス
+ *                       (未設定なら GOOGLE_APPLICATION_CREDENTIALS)
+ *   SPREADSHEET_ID      スプレッドシート ID
+ *   SHEET_NAME          追記先のシート名 (省略時は先頭のシート)
+ * スプレッドシートは credential JSON の client_email に編集者として共有しておくこと。
+ * 列は チャンネル名 / 投稿日時 / ユーザー / スキル / 画像-カード番号 / メッセージ URL。
  */
 
 import { Client, GatewayIntentBits, TextChannel, type Attachment, type Message } from "discord.js";
 import { createWorker, type Worker } from "tesseract.js";
 import { ocrCards } from "./card-ocr.js";
+import { SheetsAppender, type SheetsConfig } from "./sheets.js";
 
 /** botのユーザーID */
 const USER_ID = "898084778123853864";
@@ -70,6 +81,27 @@ function loadDiscordConfig(path: string): { token: string; user: string } {
   if (!token) throw new Error("discord token is required");
   if (!user) throw new Error("discord user is required");
   return { token, user: String(user) };
+}
+
+function loadSheetsConfig(): SheetsConfig {
+  const credentialsPath = "credentials.json";
+  const spreadsheetId = process.env.SPREADSHEET_ID;
+  if (!credentialsPath) throw new Error("GOOGLE_CREDENTIALS (credential JSON path) is required");
+  if (!spreadsheetId) throw new Error("SPREADSHEET_ID is required");
+  return { credentialsPath, spreadsheetId, sheetName: process.env.SHEET_NAME || undefined };
+}
+
+/** スプレッドシートに書く日時 (日本時間, yyyy/MM/dd HH:mm:ss) */
+function formatDate(date: Date): string {
+  return date.toLocaleString("ja-JP", {
+    timeZone: "Asia/Tokyo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -197,9 +229,14 @@ async function getDisplayName(message: Message): Promise<string> {
   return member?.displayName ?? message.author.displayName;
 }
 
-async function processMessage(worker: Worker, message: Message): Promise<UndetectedImage[]> {
+async function processMessage(
+  worker: Worker,
+  sheets: SheetsAppender,
+  message: Message,
+): Promise<UndetectedImage[]> {
   const displayName = await getDisplayName(message);
   const undetected: UndetectedImage[] = [];
+  const rows: string[][] = [];
 
   // 1. 👀
   const eyes = await message.react("👀");
@@ -225,15 +262,21 @@ async function processMessage(worker: Worker, message: Message): Promise<Undetec
       undetected.push({ message, displayName, index: i + 1, attachment });
     }
     for (const [j, text] of texts.entries()) {
-      console.log(`${i + 1}-${j + 1}: ${text}`);
+      const index = `${i + 1}-${j + 1}`;
+      console.log(`${index}: ${text}`);
+      const channelName = ("name" in message.channel ? message.channel.name : null) ?? message.channelId;
+      rows.push([channelName, displayName, formatDate(message.createdAt), index, text, message.url]);
     }
   }
 
-  // 5. ✅ (処理中の 👀 は外す)
+  // 5. スプレッドシートに追記 (失敗したら例外で抜け、✅ はつけない)
+  await sheets.append(rows);
+
+  // 6. ✅ (処理中の 👀 は外す)
   await message.react("✅");
   await eyes.users.remove();
 
-  // 6. 記録したカード数と、検出できなかった画像を返信
+  // 7. 記録したカード数と、検出できなかった画像を返信
   const lines: string[] = [];
   if (cardCount > 0) {
     lines.push(`ℹ️${cardCount}件のスキルを記録しました。`);
@@ -256,6 +299,7 @@ async function processMessage(worker: Worker, message: Message): Promise<Undetec
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
   const { token, user } = loadDiscordConfig(opts.configPath);
+  const sheets = new SheetsAppender(loadSheetsConfig());
 
   const client = new Client({
     intents: [
@@ -289,7 +333,7 @@ async function main(): Promise<void> {
     const undetected: UndetectedImage[] = [];
     for (const message of messages) {
       try {
-        undetected.push(...(await processMessage(worker, message)));
+        undetected.push(...(await processMessage(worker, sheets, message)));
       } catch (err) {
         console.error(`[ocr] Error processing message ${message.id}:`, err);
       }

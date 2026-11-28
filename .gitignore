@@ -11,6 +11,8 @@ config.yaml
 .env.yaml
 .sessions.json
 .message-sessions.json
+credentials*.json
+service-account*.json
 
 # Logs
 *.log
