@@ -229,6 +229,25 @@ async function getDisplayName(message: Message): Promise<string> {
   return member?.displayName ?? message.author.displayName;
 }
 
+/** OCR 結果中の「〇〇のメインスキル!」 (全角の ！ も許容) */
+const MAIN_SKILL_PATTERN = /のメインスキル[!！]/;
+
+/**
+ * OCR 結果から「〇〇のメインスキル!」より後ろの効果を取り出し、改行を半角スペースにする
+ * @returns 見つからない、または効果が空なら undefined (読み取り失敗)
+ */
+function extractSkillEffect(text: string): string | undefined {
+  const match = MAIN_SKILL_PATTERN.exec(text);
+  if (!match) return undefined;
+  const effect = text
+    .slice(match.index + match[0].length)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join(" ");
+  return effect === "" ? undefined : effect;
+}
+
 async function processMessage(
   worker: Worker,
   sheets: SheetsAppender,
@@ -246,26 +265,36 @@ async function processMessage(
     console.log(`[${displayName}] (画像なし) message ${message.id}`);
   }
 
-  let cardCount = 0;
+  /** リプライに載せる各スキルの効果 */
+  const effects: string[] = [];
   for (const [i, attachment] of images.entries()) {
     // 2. ダウンロード
     const buffer = await downloadImage(attachment.url);
 
     // 3. 下半分の白いカードを検出し、アイコン除去・二値化してから OCR
     const texts = await ocrCards(worker, buffer);
-    cardCount += texts.length;
 
-    // 4. 出力
+    // 4. 出力 (カードが見つからない、または効果を読み取れないカードがあれば読み取り失敗)
     console.log(`----- ${displayName} (${attachment.name}) -----`);
-    if (texts.length === 0) {
+    let failed = texts.length === 0;
+    if (failed) {
       console.log("(白いカードが見つかりません)");
-      undetected.push({ message, displayName, index: i + 1, attachment });
     }
     for (const [j, text] of texts.entries()) {
       const index = `${i + 1}-${j + 1}`;
+      const effect = extractSkillEffect(text);
+      if (effect === undefined) {
+        console.log(`${index}: (スキルを読み取れません) ${text}`);
+        failed = true;
+        continue;
+      }
+      effects.push(effect);
       console.log(`${index}: ${text}`);
       const channelName = ("name" in message.channel ? message.channel.name : null) ?? message.channelId;
       rows.push([channelName, displayName, formatDate(message.createdAt), index, text, message.url]);
+    }
+    if (failed) {
+      undetected.push({ message, displayName, index: i + 1, attachment });
     }
   }
 
@@ -278,12 +307,14 @@ async function processMessage(
 
   // 7. 記録したカード数と、検出できなかった画像を返信
   const lines: string[] = [];
-  if (cardCount > 0) {
-    lines.push(`ℹ️${cardCount}件のスキルを記録しました。`);
-  }
   if (undetected.length > 0) {
     const indices = undetected.map((u) => u.index).join("、");
     lines.push(`⚠️${indices}枚目の画像は自動検出できませんでした。`);
+    lines.push("");
+  }
+  if (effects.length > 0) {
+    lines.push(`ℹ️${effects.length}件のスキルを記録しました。`);
+    lines.push(...effects.map((effect) => `* ${effect}`));
   }
   if (lines.length > 0) {
     await message.reply(lines.join("\n"));
